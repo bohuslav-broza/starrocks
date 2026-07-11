@@ -371,12 +371,15 @@ public class ClusterSnapshotMgr implements GsonPostProcessable {
         Map<Long, AlterJobV2> alterJobs =
                 new HashMap<>(GlobalStateMgr.getCurrentState().getRollupHandler().getAlterJobsV2());
         alterJobs.putAll(GlobalStateMgr.getCurrentState().getSchemaChangeHandler().getAlterJobsV2());
+        // Every ALTER job of the table pins its tablets while the job is unfinished
+        // (finishedTimeMs == -1) or while a retained snapshot may still reference the
+        // pre-ALTER tablets (finished at/after the safe-deletion boundary).
         for (AlterJobV2 alterJob : alterJobs.values()) {
             if (alterJob.getTableId() == tableId) {
-                if (alterJob.getFinishedTimeMs() >= safeDeletionTimeMs) {
+                long finishedTimeMs = alterJob.getFinishedTimeMs();
+                if (finishedTimeMs == -1 || finishedTimeMs >= safeDeletionTimeMs) {
                     return false;
                 }
-                break;
             }
         }
 

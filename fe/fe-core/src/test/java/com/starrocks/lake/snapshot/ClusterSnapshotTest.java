@@ -748,6 +748,108 @@ public class ClusterSnapshotTest {
     }
 
     @Test
+    public void testDeletionControlMultipleAlterJobsPerTable() {
+        new MockUp<RunMode>() {
+            @Mock
+            public boolean isSharedDataMode() {
+                return true;
+            }
+        };
+
+        final long dbId = 2;
+        final long tableOldJobIdLower = 30;  // old finished job carries the lower job id
+        final long tableNewJobIdLower = 31;  // newer finished job carries the lower job id
+        final long tableWithRunningJob = 32; // old finished job plus an unfinished (RUNNING) job
+        final long tableAllJobsOld = 33;     // every job finished before the boundary
+
+        // Table 30: old finished ALTER (job id 101) + newer finished ALTER (job id 102).
+        AlterJobV2 t30Old = new SchemaChangeJobV2(101, dbId, tableOldJobIdLower, "t30", 100000);
+        t30Old.setJobState(AlterJobV2.JobState.FINISHED);
+        t30Old.setFinishedTimeMs(1000);
+        AlterJobV2 t30New = new SchemaChangeJobV2(102, dbId, tableOldJobIdLower, "t30", 100000);
+        t30New.setJobState(AlterJobV2.JobState.FINISHED);
+        t30New.setFinishedTimeMs(Long.MAX_VALUE);
+
+        // Table 31: same pair, mirrored job ids (201 = newer job, 202 = old job) so no single
+        // map-iteration order can satisfy both this table and table 30 via a first-match shortcut.
+        AlterJobV2 t31New = new SchemaChangeJobV2(201, dbId, tableNewJobIdLower, "t31", 100000);
+        t31New.setJobState(AlterJobV2.JobState.FINISHED);
+        t31New.setFinishedTimeMs(Long.MAX_VALUE);
+        AlterJobV2 t31Old = new SchemaChangeJobV2(202, dbId, tableNewJobIdLower, "t31", 100000);
+        t31Old.setJobState(AlterJobV2.JobState.FINISHED);
+        t31Old.setFinishedTimeMs(1000);
+
+        // Table 32: old finished ALTER + RUNNING ALTER whose finishedTimeMs is still -1.
+        AlterJobV2 t32Old = new SchemaChangeJobV2(301, dbId, tableWithRunningJob, "t32", 100000);
+        t32Old.setJobState(AlterJobV2.JobState.FINISHED);
+        t32Old.setFinishedTimeMs(1000);
+        AlterJobV2 t32Running = new SchemaChangeJobV2(302, dbId, tableWithRunningJob, "t32", 100000);
+        t32Running.setJobState(AlterJobV2.JobState.RUNNING);
+
+        // Table 33: two finished ALTERs, both older than any snapshot boundary.
+        AlterJobV2 t33Old1 = new SchemaChangeJobV2(401, dbId, tableAllJobsOld, "t33", 100000);
+        t33Old1.setJobState(AlterJobV2.JobState.FINISHED);
+        t33Old1.setFinishedTimeMs(1000);
+        AlterJobV2 t33Old2 = new SchemaChangeJobV2(402, dbId, tableAllJobsOld, "t33", 100000);
+        t33Old2.setJobState(AlterJobV2.JobState.FINISHED);
+        t33Old2.setFinishedTimeMs(2000);
+
+        // Split the jobs across both handlers so the merged rollup + schema-change view is exercised.
+        MaterializedViewHandler rollupHandler = new MaterializedViewHandler();
+        SchemaChangeHandler schemaChangeHandler = new SchemaChangeHandler();
+        rollupHandler.addAlterJobV2(t30Old);
+        rollupHandler.addAlterJobV2(t31New);
+        schemaChangeHandler.addAlterJobV2(t30New);
+        schemaChangeHandler.addAlterJobV2(t31Old);
+        schemaChangeHandler.addAlterJobV2(t32Old);
+        schemaChangeHandler.addAlterJobV2(t32Running);
+        schemaChangeHandler.addAlterJobV2(t33Old1);
+        schemaChangeHandler.addAlterJobV2(t33Old2);
+
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public SchemaChangeHandler getSchemaChangeHandler() {
+                return schemaChangeHandler;
+            }
+
+            @Mock
+            public MaterializedViewHandler getRollupHandler() {
+                return rollupHandler;
+            }
+        };
+
+        final ClusterSnapshotMgr localClusterSnapshotMgr = new ClusterSnapshotMgr();
+        localClusterSnapshotMgr.setAutomatedSnapshotOn(storageVolumeName);
+        ClusterSnapshotJob snapshotJob = localClusterSnapshotMgr.createAutomatedSnapshotJob();
+        snapshotJob.setState(ClusterSnapshotJobState.FINISHED);
+        // Safe-deletion boundary == snapshotJob.getCreatedTimeMs(): finishedTimeMs 1000/2000 fall
+        // below it, Long.MAX_VALUE falls at/above it.
+
+        int rollupJobCountBefore = rollupHandler.getAlterJobsV2().size();
+
+        // A table whose newest ALTER finished at/after the boundary is unsafe, no matter which of
+        // its jobs an iteration visits first.
+        Assertions.assertFalse(localClusterSnapshotMgr.isTableSafeToDeleteTablet(tableOldJobIdLower),
+                "table with old finished + newer finished ALTER (old job id lower) must be unsafe");
+        Assertions.assertFalse(localClusterSnapshotMgr.isTableSafeToDeleteTablet(tableNewJobIdLower),
+                "table with old finished + newer finished ALTER (new job id lower) must be unsafe");
+
+        // A table with any unfinished ALTER (finishedTimeMs == -1) is unsafe.
+        Assertions.assertFalse(localClusterSnapshotMgr.isTableSafeToDeleteTablet(tableWithRunningJob),
+                "table with old finished + RUNNING ALTER must be unsafe");
+
+        // A table whose every ALTER finished before the boundary is safe.
+        Assertions.assertTrue(localClusterSnapshotMgr.isTableSafeToDeleteTablet(tableAllJobsOld),
+                "table whose ALTERs all finished before the boundary must be safe");
+
+        // The deletion check must not leak schema-change jobs into the rollup handler's live job map.
+        Assertions.assertEquals(rollupJobCountBefore, rollupHandler.getAlterJobsV2().size(),
+                "isTableSafeToDeleteTablet must not mutate the rollup handler's job map");
+
+        localClusterSnapshotMgr.setAutomatedSnapshotOff();
+    }
+
+    @Test
     public void testResetStateAfterRestore() {
         new MockUp<RunMode>() {
             @Mock
